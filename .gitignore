@@ -1,0 +1,21 @@
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+venv/
+.venv/
+
+# API keys and secrets
+.env
+.env.*
+
+# Personal quiz history
+quiz_history.json
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
