@@ -19,3 +19,8 @@ quiz_history.json
 
 # IDE
 .vscode/
+
+# Personal history files
+assessment_history.json
+quiz_history.json
+quiz_history.jsonl
