@@ -1,118 +1,133 @@
-import streamlit as st
-import re
 import json
 import os
-from pathlib import Path
+import re
+from datetime import datetime, timezone
+import pandas as pd
+
+import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
-from datetime import datetime
 
-HISTORY_FILE = Path(__file__).parent / "quiz_history.jsonl"
+from auth import get_authenticated_client, logout, show_auth_page
+
+load_dotenv()
+
+st.set_page_config(page_title="AI Study Buddy", page_icon="🤖", layout="wide")
+
+# ---------- Authentication ----------
+supabase = get_authenticated_client()
+if supabase is None:
+    show_auth_page()
+    st.stop()
+
+user_id = st.session_state["user_id"]
+user_email = st.session_state.get("email", "")
+display_name = user_email.split("@")[0] if user_email else "Learner"
+
+streak = 0
+
+# ---------- Groq AI ----------
+groq_key = os.getenv("GROQ_API_KEY")
+ai_client = (
+    OpenAI(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
+    if groq_key
+    else None
+)
 
 
-def save_quiz_result(name, subject, score, total):
+def ask_ai(prompt):
+    if ai_client is None:
+        return "Groq API key not found. Check GROQ_API_KEY in your .env file."
 
-    result = {
-        "name": name,
+    try:
+        response = ai_client.chat.completions.create(
+            model="openai/gpt-oss-120b",
+            messages=[
+                {"role": "system", "content": "You are a friendly, patient and accurate Python tutor."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.4,
+        )
+        return response.choices[0].message.content or "The AI returned an empty response."
+    except Exception as exc:
+        return f"AI request failed: {exc}"
+
+
+# ---------- Supabase data access ----------
+def save_quiz_result(subject, score, total):
+    row = {
+        "user_id": user_id,
+        "name": display_name,
         "subject": subject,
-        "score": score,
-        "total": total,
-        "percentage": round((score / total) * 100, 2)
+        "score": int(score),
+        "total": int(total),
+        "percentage": round((score / total) * 100, 2),
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
-
-    with open(HISTORY_FILE, "a", encoding="utf-8") as file:
-        json.dump(result, file)
-        file.write("\n")
-
-# Assessment history file
-ASSESSMENT_FILE = Path(__file__).parent / "assessment_history.json"
+    supabase.table("quiz_history").insert(row).execute()
 
 
-# Save AI knowledge assessments
 def save_assessment(topic, understanding, feedback, score):
-    history = []
-
-    if ASSESSMENT_FILE.exists():
-        try:
-            with open(ASSESSMENT_FILE, "r", encoding="utf-8") as file:
-                history = json.load(file)
-
-            if not isinstance(history, list):
-                history = []
-
-        except (json.JSONDecodeError, OSError):
-            history = []
-
-    assessment = {
+    row = {
+        "user_id": user_id,
         "topic": topic,
         "understanding": understanding,
         "feedback": feedback,
-        "score": score,
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        "score": int(score),
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
-
-    history.append(assessment)
-
-    with open(ASSESSMENT_FILE, "w", encoding="utf-8") as file:
-        json.dump(history, file, indent=4, ensure_ascii=False)
-
-# Load environment variables
-load_dotenv()
-
-# Connect to Groq
-api_key = os.getenv("GROQ_API_KEY")
-
-client = OpenAI(
-    api_key=api_key,
-    base_url="https://api.groq.com/openai/v1"
-)
-
-# AI function
-def ask_ai(prompt):
-
-    if not api_key:
-        return "Groq API key not found. Check your .env file."
-
-    try:
-        response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are a friendly and patient Python tutor."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
-        )
-
-        return response.choices[0].message.content
-
-    except Exception as e:
-        return f"Something went wrong: {e}"
+    supabase.table("assessment_history").insert(row).execute()
 
 
-# Page configuration
-st.set_page_config(
-    page_title="AI Study Buddy",
-    page_icon="🤖",
-    layout="wide"
-)
+def load_quiz_history():
+    response = (
+        supabase.table("quiz_history")
+        .select("id,name,subject,score,total,percentage,created_at")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return response.data or []
 
-# Application title
-st.title("🤖 AI Study Buddy")
 
-st.subheader("Your Personal AI-Powered Learning Assistant")
+def load_assessment_history():
+    response = (
+        supabase.table("assessment_history")
+        .select("id,topic,understanding,feedback,score,created_at")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return response.data or []
 
-st.write(
-    "Welcome! I'm your AI Study Buddy. "
-    "Let's make learning Python easier and smarter."
-)
 
-# Sidebar
+def parse_quiz_json(raw_text):
+    """Accept JSON returned directly or inside a Markdown code fence."""
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+
+    questions = data.get("questions")
+    if not isinstance(questions, list) or len(questions) != 5:
+        raise ValueError("The AI response must contain exactly five questions.")
+
+    for question in questions:
+        if not all(key in question for key in ("question", "options", "answer", "explanation")):
+            raise ValueError("A question is missing a required field.")
+        if question["answer"] not in ("A", "B", "C", "D"):
+            raise ValueError("A question has an invalid correct-answer key.")
+        if not all(option in question["options"] for option in ("A", "B", "C", "D")):
+            raise ValueError("Each question must have options A, B, C and D.")
+
+    return data
+
+
+# ---------- App shell ----------
 st.sidebar.title("📚 Navigation")
+st.sidebar.caption(f"Signed in as {user_email}")
+if st.sidebar.button("Logout"):
+    logout()
 
 menu = st.sidebar.radio(
     "Choose an option:",
@@ -122,240 +137,324 @@ menu = st.sidebar.radio(
         "Generate a Quiz",
         "Check My Knowledge",
         "Learning History",
-        "AI Recommendations"
-    ]
+        "AI Recommendations",
+    ],
 )
 
-# Load quiz history
-def load_quiz_history():
-    history = []
+st.title("🤖 AI Study Buddy")
+st.subheader("Your Personal AI-Powered Learning Assistant")
 
-    if HISTORY_FILE.exists():
-        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
-            for line in file:
-                try:
-                    history.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+# Load only the signed-in user's records. RLS is the actual security boundary;
+# the user_id filter is also included for clarity and efficient queries.
+try:
+    quiz_history = load_quiz_history()
+    assessment_history = load_assessment_history()
+except Exception as exc:
+    st.error(f"Could not load your private learning data from Supabase: {exc}")
+    st.stop()
 
-    return history
 
-# Home page
+
+# ========== Home ==========
 if menu == "Home":
+    st.header(f"Welcome back, {display_name}! 👋")
 
-    st.header("Welcome to your learning dashboard!")
+    # Calculate quiz statistics
+    total_quizzes = len(quiz_history)
 
-    
-    # Load saved quiz history
-    history = load_quiz_history()
+    percentages = [
+        float(row.get("percentage") or 0)
+        for row in quiz_history
+    ]
 
-    # Calculate dashboard statistics
-    total_quizzes = len(history)
+    average_score = (
+        sum(percentages) / total_quizzes
+        if total_quizzes else 0
+    )
 
-    if total_quizzes > 0:
+    best_score = max(percentages) if percentages else 0
 
-        average_score = sum(
-            quiz["percentage"] for quiz in history
-        ) / total_quizzes
+    # Calculate assessment statistics
+    assessment_scores = [
+        float(row.get("score") or 0)
+        for row in assessment_history
+        if row.get("score") is not None
+    ]
 
-        best_score = max(
-            quiz["percentage"] for quiz in history
+    total_assessments = len(assessment_history)
+
+    assessment_average = (
+        sum(assessment_scores) / len(assessment_scores)
+        if assessment_scores else 0
+    )
+
+        # Learning analytics
+
+    from datetime import date, timedelta
+
+    # Collect learning activity dates
+    activity_dates = set()
+
+    for record in quiz_history + assessment_history:
+        created_at = record.get("created_at")
+
+        if created_at:
+            try:
+                activity_date = datetime.fromisoformat(
+                    created_at.replace("Z", "+00:00")
+                ).date()
+
+                activity_dates.add(activity_date)
+
+            except (ValueError, TypeError):
+                pass
+
+    # Calculate learning streak
+    today = datetime.now(timezone.utc).date()
+    streak = 0
+
+    if activity_dates:
+        latest_activity = max(activity_dates)
+
+        if latest_activity >= today - timedelta(days=1):
+            current_day = latest_activity
+
+            while current_day in activity_dates:
+                streak += 1
+                current_day -= timedelta(days=1)
+
+    # Calculate recent performance trend
+    score_trend = None
+
+    if len(percentages) >= 2:
+        score_trend = percentages[-1] - percentages[-2]
+
+    # Calculate topic-wise average scores
+    topic_scores = {}
+
+    for quiz in quiz_history:
+        topic = quiz.get('subject', 'General').strip().lower()
+
+        topic_scores.setdefault(topic, []).append(
+            float(quiz.get("percentage") or 0)
         )
 
-        if average_score < 50:
-            learning_level = "Beginner"
-        elif average_score < 75:
-            learning_level = "Intermediate"
-        else:
-            learning_level = "Advanced"
+    topic_averages = {
+        topic: sum(scores) / len(scores)
+        for topic, scores in topic_scores.items()
+    }
 
-    else:
-        average_score = 0
-        best_score = 0
+    # Determine learning level
+    if not total_quizzes or average_score < 50:
         learning_level = "Beginner"
+    elif average_score < 75:
+        learning_level = "Intermediate"
+    else:
+        learning_level = "Advanced"
 
-    # Display metrics
+    # Main statistics
+    st.subheader("📊 Your Learning Overview")
+
     col1, col2, col3 = st.columns(3)
 
-    with col1:
-        st.metric("Quizzes Attempted", total_quizzes)
+    col1.metric("Quizzes Attempted", total_quizzes)
+    col2.metric("Average Quiz Score", f"{average_score:.1f}%")
+    col3.metric("Learning Level", learning_level)
 
-    with col2:
-        st.metric("Average Score", f"{average_score:.1f}%")
+    col1, col2, col3 = st.columns(3)
 
-    with col3:
-        st.metric("Learning Level", learning_level)
+    col1.metric("Best Quiz Score", f"{best_score:.1f}%")
+    col2.metric("Knowledge Assessments", total_assessments)
+    col3.metric(
+        "Average Assessment Score",
+        f"{assessment_average:.1f}/100"
+    )
 
-    st.metric("Best Quiz Score", f"{best_score:.1f}%")
+    st.divider()
+    # Learning Analytics
+    st.divider()
+    st.subheader("📊 Your Learning Analytics")
 
+    col1, col2, col3 = st.columns(3)
+    col1.metric("🔥 Learning Streak", f"{streak} days")
 
-# Learning performance chart
-    if history:
-        st.subheader("📈 Your Learning Progress")
+    if score_trend is not None:
+        trend_text = f"{score_trend:+.1f}%"
+    else:
+        trend_text = "Not enough data"
 
-        scores = [
-            quiz["percentage"] for quiz in history
-        ]
+    col2.metric("📈 Score Trend", trend_text)
+    col3.metric("📚 Topics Practiced", len(topic_averages))
 
-        st.line_chart(scores)
+    # Topic-wise performance
+    if topic_averages:
+        st.subheader("📖 Topic-wise Performance")
+        topic_data = pd.DataFrame({
+            "Topic": list(topic_averages.keys()),
+            "Average Score": list(topic_averages.values())
+        })
+        st.bar_chart(topic_data.set_index("Topic"))
+    else:
+        st.info("Complete a quiz to see topic-wise performance.")
 
+    # Quiz progress chart
+    st.subheader("📈 Your Learning Progress")
+    if percentages:
+        progress_data = pd.DataFrame({
+            "Quiz Attempt": [
+                f"Quiz {i}" for i in range(1, len(percentages) + 1)
+            ],
+            "Quiz Score (%)": list(reversed(percentages))
+        })
+        progress_data = progress_data.set_index("Quiz Attempt")
+        st.bar_chart(progress_data)
     else:
         st.info("Complete your first quiz to see your progress!")
 
-        st.info("Select an option from the sidebar to get started!")
+    # Recent quiz activity
+    st.subheader("📝 Recent Quiz Activity")
+    if quiz_history:
+        for quiz in quiz_history[:5]:
+            with st.expander(
+                f"{quiz.get('subject', 'Quiz')} — "
+                f"{quiz.get('percentage', 0)}%"
+            ):
+                st.write(f"Score: {quiz.get('score')}/{quiz.get('total')}")
+                st.write(f"Quiz ID: {quiz.get('id')}")
+                st.write(f"Date: {quiz.get('created_at', 'Unavailable')}")
+    else:
+        st.info("No quiz attempts yet.")
 
-# Topic explanation
+    st.divider()
+
+    # Recent knowledge assessments
+    st.subheader("🧠 Recent Knowledge Assessments")
+    if assessment_history:
+        for assessment in assessment_history[:5]:
+            with st.expander(
+                f"{assessment.get('topic', 'Assessment')} — "
+                f"{assessment.get('score', 0)}/100"
+            ):
+                st.write(
+                    f"Understanding: "
+                    f"{assessment.get('understanding', 'N/A')}"
+                )
+                st.write(
+                    f"Feedback: "
+                    f"{assessment.get('feedback', 'N/A')}"
+                )
+                st.write(
+                    f"Date: "
+                    f"{assessment.get('created_at', 'Unavailable')}"
+                )
+    else:
+        st.info("No knowledge assessments yet.")
+
+    st.divider()
+    st.caption(
+        "Keep learning every day! Your progress is saved securely."
+    )
+
+
+# ---------- Explain a Topic ----------
 elif menu == "Explain a Topic":
-
     st.header("📖 Explain a Topic")
-
     topic = st.text_input("What would you like to learn?")
 
-    if st.button("Explain"):
-
-        if topic:
-
+    if st.button("Explain", type="primary"):
+        if not topic.strip():
+            st.warning("Please enter a topic.")
+        else:
+            prompt = (
+                f"Explain {topic.strip()} to a beginner. Use simple language, "
+                "practical examples and Python code wherever relevant. "
+                "Structure the answer with useful headings."
+            )
             with st.spinner("AI is preparing your explanation..."):
-
-                prompt = f"""
-                Explain {topic} to a beginner.
-                Use simple language, practical examples,
-                and Python code wherever relevant.
-                """
-
                 answer = ask_ai(prompt)
-
             st.markdown("### 📚 AI Explanation")
             st.markdown(answer)
 
-        else:
-            st.warning("Please enter a topic.")
 
-# Quiz section
-
-
-# Quiz section
+# ---------- Generate a Quiz ----------
 elif menu == "Generate a Quiz":
-
     st.header("📝 Generate a Quiz")
-
     topic = st.text_input("Enter a topic for your quiz")
+    difficulty = st.selectbox("Choose difficulty", ["Beginner", "Intermediate", "Advanced"])
 
-    difficulty = st.selectbox(
-        "Choose difficulty",
-        ["Beginner", "Intermediate", "Advanced"]
-    )
-
-    if st.button("Generate Quiz"):
-
-        if topic:
-
-            prompt = f"""
-            Create exactly 5 multiple-choice questions about {topic}
-            at {difficulty} level.
-
-            Return ONLY valid JSON in this format:
-
-            {{
-                "questions": [
-                    {{
-                        "question": "Your question",
-                        "options": {{
-                            "A": "Option A",
-                            "B": "Option B",
-                            "C": "Option C",
-                            "D": "Option D"
-                        }},
-                        "answer": "A",
-                        "explanation": "Explain why A is correct"
-                    }}
-                ]
-            }}
-
-            Make sure answer contains only A, B, C, or D.
-            """
-
-            with st.spinner("Generating your quiz..."):
-
-                try:
-                    quiz = ask_ai(prompt)
-                    quiz_data = json.loads(quiz)
-
-                    if len(quiz_data["questions"]) != 5:
-                        raise ValueError("AI did not generate 5 questions.")
-
-                    st.session_state["quiz_data"] = quiz_data
-                    st.session_state["quiz_topic"] = topic
-                    st.session_state["quiz_difficulty"] = difficulty
-                    st.session_state["quiz_submitted"] = False
-
-                except (json.JSONDecodeError, KeyError, ValueError) as e:
-                    st.error(f"Could not process the quiz: {e}")
-
-        else:
+    if st.button("Generate Quiz", type="primary"):
+        if not topic.strip():
             st.warning("Please enter a topic.")
+        else:
+            prompt = f"""
+Create exactly 5 multiple-choice questions about {topic.strip()}
+at {difficulty} level. Return ONLY valid JSON, with no Markdown fences,
+using this exact structure:
+{{
+  "questions": [
+    {{
+      "question": "Question text",
+      "options": {{"A": "Option A", "B": "Option B", "C": "Option C", "D": "Option D"}},
+      "answer": "A",
+      "explanation": "Why this answer is correct"
+    }}
+  ]
+}}
+The answer field must be exactly A, B, C or D.
+"""
+            with st.spinner("Generating your quiz..."):
+                raw_quiz = ask_ai(prompt)
 
-    # Display interactive quiz
+            try:
+                quiz_data = parse_quiz_json(raw_quiz)
+                st.session_state["quiz_data"] = quiz_data
+                st.session_state["quiz_topic"] = topic.strip()
+                st.session_state["quiz_difficulty"] = difficulty
+                st.session_state["quiz_submitted"] = False
+                st.session_state.pop("quiz_score", None)
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                st.error(f"Could not process the generated quiz: {exc}")
+                st.code(raw_quiz)
+
     if "quiz_data" in st.session_state:
-
         quiz_data = st.session_state["quiz_data"]
-
         st.divider()
-        st.subheader(f"📚 {st.session_state['quiz_topic']} Quiz")
+        st.subheader(f"📚 {st.session_state['quiz_topic']} — {st.session_state['quiz_difficulty']}")
 
-        with st.form("quiz_form"):
+        if not st.session_state.get("quiz_submitted", False):
+            with st.form("quiz_form"):
+                answers = {}
+                for index, question in enumerate(quiz_data["questions"]):
+                    st.markdown(f"### Question {index + 1}")
+                    st.write(question["question"])
+                    answers[index] = st.radio(
+                        "Choose your answer:",
+                        ["A", "B", "C", "D"],
+                        format_func=lambda key, opts=question["options"]: f"{key}. {opts[key]}",
+                        key=f"quiz_answer_{index}",
+                    )
+                    st.divider()
+                submitted = st.form_submit_button("Submit Quiz")
 
-            answers = {}
-
-            for i, question in enumerate(quiz_data["questions"]):
-
-                st.markdown(f"### Question {i + 1}")
-                st.write(question["question"])
-
-                options = question["options"]
-
-                selected = st.radio(
-                    "Choose your answer:",
-                    list(options.keys()),
-                    format_func=lambda x: f"{x}. {options[x]}",
-                    key=f"answer_{i}"
+            if submitted:
+                score = sum(
+                    answers[index] == question["answer"]
+                    for index, question in enumerate(quiz_data["questions"])
                 )
+                total = len(quiz_data["questions"])
+                try:
+                    save_quiz_result(st.session_state["quiz_topic"], score, total)
+                    st.session_state["quiz_score"] = int(score)
+                    st.session_state["quiz_submitted"] = True
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Your result could not be saved to Supabase: {exc}")
 
-                answers[i] = selected
-
-                st.divider()
-
-            submitted = st.form_submit_button("Submit Quiz")
-
-        if submitted:
-
-            score = 0
-
-            for i, question in enumerate(quiz_data["questions"]):
-
-                if answers[i] == question["answer"]:
-                    score += 1
-                # Save quiz result permanently
-            total = len(quiz_data["questions"])
-
-            save_quiz_result(
-                "Alex",
-                topic,
-                score,
-                total
-            )
-            st.session_state["quiz_score"] = score
-            st.session_state["quiz_submitted"] = True
-
-        # Display results
         if st.session_state.get("quiz_submitted", False):
-
             score = st.session_state["quiz_score"]
             total = len(quiz_data["questions"])
-            percentage = (score / total) * 100
-
+            percentage = score / total * 100
             st.subheader("🏆 Your Quiz Results")
-
             st.metric("Your Score", f"{score}/{total}")
             st.metric("Percentage", f"{percentage:.1f}%")
 
@@ -367,268 +466,181 @@ elif menu == "Generate a Quiz":
                 st.warning("Keep learning! You'll improve with practice. 💪")
 
             st.subheader("📖 Answer Review")
-
-            for i, question in enumerate(quiz_data["questions"]):
-
-                correct = question["answer"]
-
-                st.markdown(f"**Question {i + 1}: {question['question']}**")
-
-                st.write(f"Correct answer: {correct}")
-
-                st.write(
-                    f"Explanation: {question['explanation']}"
-                )
-
+            for index, question in enumerate(quiz_data["questions"]):
+                st.markdown(f"**Question {index + 1}: {question['question']}**")
+                st.write(f"Correct answer: {question['answer']}. {question['options'][question['answer']]}")
+                st.write(f"Explanation: {question['explanation']}")
                 st.divider()
 
 
-# Knowledge section
-
-# Knowledge section
+# ---------- Check My Knowledge ----------
 elif menu == "Check My Knowledge":
-
     st.header("🧠 Check My Knowledge")
     st.write("Test your understanding with AI-powered feedback!")
 
-    # Topic input
-    topic = st.text_input(
-        "What topic have you studied?",
-        placeholder="e.g. Python Functions"
-    )
-
-    # Student explanation
+    topic = st.text_input("What topic have you studied?", placeholder="e.g. Python Functions")
     understanding = st.text_area(
         "Explain what you have learned in your own words:",
         placeholder="Write your explanation here...",
-        height=200
+        height=200,
     )
 
-    # Evaluate button
-    if st.button("Evaluate My Understanding"):
-
+    if st.button("Evaluate My Understanding", type="primary"):
         if not topic.strip() or not understanding.strip():
             st.warning("Please enter both a topic and your explanation.")
-
         else:
             prompt = f"""
-            You are a friendly and experienced programming tutor.
+You are a friendly, experienced programming tutor.
+A student has studied: {topic.strip()}
+Their explanation:
+{understanding.strip()}
 
-            A student has studied: {topic}
-
-            Here is the student's explanation:
-            {understanding}
-
-            Evaluate the student's understanding.
-
-            Provide your response in this format:
-            ## Understanding Score
-            Your FIRST line MUST be exactly in this format:
-            SCORE: 78
-
-            Replace 78 with the actual integer score from 0 to 100.
-            Then provide the remaining feedback sections.
-
-            ## What You Got Right
-            Explain the concepts the student understood correctly.
-
-            ## What Needs Improvement
-            Identify missing or incorrect concepts.
-
-            ## Correct Explanation
-            Explain the topic in simple beginner-friendly language.
-
-            ## Recommended Next Steps
-            Suggest 3 things the student should study next.
-
-            ## Follow-up Questions
-            Ask 3 questions to test their understanding.
-
-            Be encouraging, accurate and constructive.
-            Do not give an arbitrary high score.
-            """
-
+Evaluate their understanding honestly. Your FIRST line must be exactly:
+SCORE: 78
+Replace 78 with an integer score from 0 to 100. Then include:
+## What You Got Right
+## What Needs Improvement
+## Correct Explanation
+## Recommended Next Steps
+Suggest 3 next steps.
+## Follow-up Questions
+Ask 3 questions to test their understanding.
+Be encouraging, accurate and constructive. Do not give an arbitrary high score.
+"""
             with st.spinner("🧠 AI is evaluating your understanding..."):
+                feedback = ask_ai(prompt)
 
+            match = re.search(r"(?im)^\s*SCORE:\s*(\d{1,3})\s*$", feedback)
+            if not match:
+                st.error("The AI response did not contain a valid SCORE line. Please try again.")
+                st.markdown(feedback)
+            else:
+                score = max(0, min(int(match.group(1)), 100))
+                feedback_body = re.sub(
+                    r"(?im)^\s*SCORE:\s*\d{1,3}\s*$", "", feedback, count=1
+                ).strip()
                 try:
-                    feedback = ask_ai(prompt)
-
-                    # Extract numerical score from anywhere in AI response
-                    import re
-
-                    score_match = re.search(
-                        r"SCORE:\s*(\d{1,3})",
-                        feedback,
-                        re.IGNORECASE
-                    )
-
-                    if score_match:
-                        score = int(score_match.group(1))
-                        score = max(0, min(score, 100))
-                    else:
-                        score = 0
-                        st.warning("Could not extract the assessment score.")
-
-                    # Remove score line from feedback
-                    feedback_body = re.sub(
-                        r"(?im)^\s*SCORE:\s*\d{1,3}\s*$",
-                        "",
-                        feedback
-                    ).strip()
-
-                    # Save assessment permanently
-                    save_assessment(topic, understanding, feedback, score)
-
-                    st.success("Your assessment has been saved!")
-
-                    st.markdown("## 📊 Your Learning Assessment")
-
+                    save_assessment(topic.strip(), understanding.strip(), feedback, score)
+                    st.success("Your assessment has been saved to your account.")
+                    st.subheader("📊 Your Learning Assessment")
                     st.metric("Understanding Score", f"{score}/100")
-
                     st.progress(score / 100)
-
                     st.markdown(feedback_body)
+                except Exception as exc:
+                    st.error(f"Your assessment could not be saved to Supabase: {exc}")
 
-                except Exception as e:
-                    st.error(f"Something went wrong: {e}")
 
-# History section
+# ---------- Learning History ----------
 elif menu == "Learning History":
     st.header("📊 Learning History")
-
-    history = load_quiz_history()
-
-    if history:
-        st.success(f"You have completed {len(history)} quizzes!")
-
+    if quiz_history:
+        st.success(f"You have completed {len(quiz_history)} quiz(es).")
         st.subheader("Your Previous Quiz Attempts")
-
-        for i, quiz in enumerate(reversed(history), 1):
+        for index, quiz in enumerate(quiz_history, 1):
             with st.expander(
-                f"Quiz {i}: {quiz['subject']} - {quiz['percentage']}%"
+                f"Quiz {index}: {quiz.get('subject', 'Untitled')} — {float(quiz.get('percentage') or 0):.1f}%"
             ):
-                st.write(f"**Name:** {quiz['name']}")
-                st.write(f"**Subject:** {quiz['subject']}")
-                st.write(f"**Score:** {quiz['score']}/{quiz['total']}")
-                st.write(f"**Percentage:** {quiz['percentage']}%")
-
+                st.write(f"**Score:** {quiz.get('score')}/{quiz.get('total')}")
+                st.write(f"**Percentage:** {quiz.get('percentage')}%")
+                st.write(f"**Date:** {quiz.get('created_at', 'Not recorded')}")
     else:
         st.info("No quiz history found. Complete your first quiz!")
 
-
-    # AI Assessment History
     st.divider()
     st.subheader("🧠 Your AI Knowledge Assessments")
-
-    assessment_history = []
-
-    if ASSESSMENT_FILE.exists():
-        try:
-            with open(ASSESSMENT_FILE, "r", encoding="utf-8") as file:
-                assessment_history = json.load(file)
-
-            if not isinstance(assessment_history, list):
-                assessment_history = []
-
-        except (json.JSONDecodeError, OSError):
-            st.warning("Could not load assessment history.")
-            assessment_history = []
-
     if assessment_history:
-
-        st.success(
-            f"You have completed {len(assessment_history)} AI assessments!"
-        )
-
-        for i, assessment in enumerate(
-            reversed(assessment_history), 1
-        ):
-
-            topic = assessment.get("topic", "Unknown Topic")
-            date = assessment.get("date", "Unknown Date")
-
+        for index, assessment in enumerate(assessment_history, 1):
             with st.expander(
-                f"Assessment {i}: {topic} — {date}"
+                f"Assessment {index}: {assessment.get('topic', 'Unknown topic')} — {assessment.get('score', 0)}/100"
             ):
-
-                st.markdown("### 📚 Topic")
-                st.write(topic)
-
-                st.markdown("### 📝 Your Explanation")
-                st.write(
-                    assessment.get("understanding", "")
-                )
-
-                st.markdown("### 🤖 AI Feedback")
-                st.markdown(
-                    assessment.get("feedback", "")
-                )
-
+                st.write(f"**Date:** {assessment.get('created_at', 'Not recorded')}")
+                st.markdown("**Your explanation**")
+                st.write(assessment.get("understanding", ""))
+                st.markdown("**AI feedback**")
+                st.markdown(assessment.get("feedback", ""))
     else:
-        st.info(
-            "No AI assessments found. Complete your first knowledge assessment!"
-        )
+        st.info("No AI assessments found. Complete your first knowledge assessment!")
 
-# Recommendations
 
+
+# ---------- AI Recommendations ----------
 elif menu == "AI Recommendations":
-
     st.header("🚀 AI Recommendations")
     st.write("Your personalized Python learning roadmap.")
 
-    if st.button("Generate My Learning Plan"):
-
-        history = load_quiz_history()
-
-        assessment_history = []
-
-        if ASSESSMENT_FILE.exists():
-            try:
-                with open(ASSESSMENT_FILE, "r", encoding="utf-8") as file:
-                    assessment_history = json.load(file)
-            except (json.JSONDecodeError, OSError):
-                assessment_history = []
+    if st.button("Generate My Learning Plan", type="primary"):
 
         quiz_data = [
             {
-                "topic": q.get("subject", "Unknown"),
-                "score": q.get("percentage", 0)
+                "topic": row.get("subject", "Unknown"),
+                "score": row.get("percentage", 0)
             }
-            for q in history
+            for row in quiz_history
         ]
 
         assessment_data = [
-    {
-        "topic": a.get("topic", "Unknown"),
-        "understanding": a.get("understanding", ""),
-        "score": a.get("score", "Not recorded"),
-        "feedback": a.get("feedback", "")
-    }
-    for a in assessment_history
-]
+            {
+                "topic": row.get("topic", "Unknown"),
+                "understanding": row.get("understanding", ""),
+                "score": row.get("score", 0),
+                "feedback": row.get("feedback", "")
+            }
+            for row in assessment_history
+        ]
 
         prompt = f"""
-        You are an expert Python programming tutor.
+You are an expert Python programming tutor.
+Analyze the student's actual learning history carefully.
 
-        Analyze this student's learning history.
+Quiz results:
+{json.dumps(quiz_data, indent=2)}
 
-        Quiz Results:
-        {json.dumps(quiz_data, indent=2)}
+Knowledge assessments:
+{json.dumps(assessment_data, indent=2)}
 
-        Knowledge Assessments:
-        {json.dumps(assessment_data, indent=2)}
+Create a personalized Python learning plan with these
+five sections:
 
-        Create a personalized learning plan.
+## 1. Overall Learning Progress
+Create a Markdown table with columns:
+Area | Evidence | Current Mastery
 
-        Include:
-        1. Overall learning progress.
-        2. Topics the student is strong in.
-        3. Topics that need improvement.
-        4. Five recommended topics to study next.
-        5. A practical 7-day Python study roadmap.
+Include quiz performance and assessment performance.
+Use actual scores from the supplied history.
 
-        Be specific, encouraging and beginner-friendly.
-        """
+## 2. Topics You're Strong In
+Create a Markdown table with columns:
+Topic | Why It's a Strength
+
+Every row must have a meaningful explanation.
+Only identify strengths supported by the history.
+
+## 3. Topics That Need Improvement
+Create a Markdown table with columns:
+Area | Specific Gaps
+
+Every row must contain a meaningful explanation.
+If there is insufficient evidence, say so honestly.
+
+## 4. Five Recommended Topics to Study Next
+Create a numbered list of five relevant Python topics.
+For each topic, explain what the student will learn.
+
+## 5. Practical 7-Day Python Study Roadmap
+Create a Markdown table with columns:
+Day | Goal | Mini-Lesson | Hands-On Exercise
+
+Include all seven days with practical exercises.
+
+IMPORTANT:
+- Never leave table cells empty.
+- Do not invent quiz scores or assessment results.
+- Base recommendations on actual learning history.
+- If information is unavailable, explicitly say so.
+- Use beginner-friendly explanations.
+- Make the roadmap practical and achievable.
+- Format everything using clean Markdown.
+"""
 
         with st.spinner("Analyzing your learning progress..."):
             recommendations = ask_ai(prompt)

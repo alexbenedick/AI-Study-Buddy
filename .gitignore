@@ -24,3 +24,7 @@ quiz_history.json
 assessment_history.json
 quiz_history.json
 quiz_history.jsonl
+# JSON Lines history files
+*.jsonl
+# Local database testing
+test_supabase.py
